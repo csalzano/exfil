@@ -15,7 +15,7 @@
 #
 #       extracts WordPress databases and files
 #
-#		version 3.1.0
+#		version 3.2.0
 #
 
 
@@ -72,6 +72,92 @@ done
 RED='\033[0;31m'
 NO_COLOR='\033[0m' # No Color
 
+exfil_fail() {
+	printf "${RED}%s${NO_COLOR}\n" "$1" >&2
+	exit 1
+}
+
+# PHP 8.5 prints a WP-CLI deprecation on stdout. Values read here are written
+# back into wp-config.php, so that notice has to stay off stdout.
+exfil_wp() {
+	php -d display_errors=0 "$(command -v wp)" "$@"
+}
+
+exfil_host_is_wpengine() {
+	[[ "${SITE[ssh_user_at_host]}" == *"wpengine.net"* ]]
+}
+
+# WP Engine serves WordPress at /sites/<install>, not the SSH home directory.
+exfil_remote_wp_path() {
+	local path="${SITE[production_path]}"
+	if exfil_host_is_wpengine; then
+		path="/${path}"
+	fi
+	printf '%s' "${path%/}"
+}
+
+exfil_ssh() {
+	if [ -n "${SITE[ssh_password]}" ]; then
+		sshpass -e ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "$@"
+	else
+		ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "$@"
+	fi
+}
+
+exfil_rsync() {
+	if [ -n "${SITE[ssh_password]}" ]; then
+		sshpass -p "${SITE[ssh_password]}" rsync "$@"
+	else
+		rsync "$@"
+	fi
+}
+
+# WP Engine's database user rejects mysqldump with the password stored in the
+# site config. wp db export reads the live wp-config.php over the SSH key.
+exfil_export_with_wpcli() {
+	local wp_path remote_sql
+	wp_path=$(exfil_remote_wp_path)
+	# A later rsync connection on WP Engine cannot see files written to /tmp.
+	remote_sql="${SITE[production_path]%/}/exfil-${SITE[production_mysql_database]}-$$.sql"
+	echo "Exporting database with wp-cli over SSH..."
+	if ! exfil_retry_command exfil_ssh "wp db export \"/${remote_sql}\" --path=\"${wp_path}\" --skip-plugins"
+	then
+		exfil_fail "wp db export failed on ${SITE[ssh_user_at_host]}."
+	fi
+	echo "wp-cli export success"
+	echo "Downloading .sql file..."
+	if ! exfil_retry_command exfil_rsync -avz --partial -e "ssh -p ${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}:${remote_sql}" "${SITE[local_path]}"
+	then
+		exfil_ssh "rm -f \"/${remote_sql}\""
+		exfil_fail "Failed to download the exported SQL file from ${SITE[ssh_user_at_host]}."
+	fi
+	mv "${SITE[local_path]}$(basename "${remote_sql}")" "${SITE[local_path]}${FILE}"
+	exfil_ssh "rm -f \"/${remote_sql}\""
+}
+
+exfil_retry_attempts="${EXFIL_RETRY_ATTEMPTS:-3}"
+exfil_retry_delay="${EXFIL_RETRY_DELAY:-5}"
+
+exfil_retry_command() {
+	local attempt=1 status
+	while true
+	do
+		"$@"
+		status=$?
+		if [ "$status" -eq 0 ]
+		then
+			return 0
+		fi
+		if [ "$attempt" -ge "$exfil_retry_attempts" ]
+		then
+			return "$status"
+		fi
+		echo "Command failed with exit ${status}. Retrying in ${exfil_retry_delay}s (${attempt}/${exfil_retry_attempts})..." >&2
+		sleep "$exfil_retry_delay"
+		attempt=$(( attempt + 1 ))
+	done
+}
+
 # Do we have a .conf file for the name provided? Check the current directory and
 # one level above.
 if [ ! -f "${site_name}.conf" ]
@@ -93,7 +179,7 @@ LOCAL_DISABLE_WP_CRON_WAS_SET=false
 if wp config has DISABLE_WP_CRON --type=constant --path="${SITE[local_path]}" >/dev/null 2>&1
 then
 	LOCAL_DISABLE_WP_CRON_WAS_SET=true
-	LOCAL_DISABLE_WP_CRON_VALUE=$(wp config get DISABLE_WP_CRON --type=constant --path="${SITE[local_path]}")
+	LOCAL_DISABLE_WP_CRON_VALUE=$(exfil_wp config get DISABLE_WP_CRON --type=constant --path="${SITE[local_path]}" 2>/dev/null | tail -n 1 | tr -d '[:space:]')
 fi
 
 # Disable WP Cron locally before we DROP all database tables.
@@ -200,12 +286,15 @@ REMOTE_WPCLI_EXPORT="/tmp/exfil-${SITE[production_mysql_database]}-$$.sql"
 if [ -z "${SITE[ssh_remote_key_file]}" ] && [ -n "${SITE[ssh_password]}" ]; # Remote key file is empty and password is not empty.
 then
 	echo "Using sshpass...";
+	if exfil_host_is_wpengine; then
+		exfil_export_with_wpcli
+	else
 	echo "Exporting database..."
 
 	# -o delivers option StrictHostKeyChecking=no to avoid a yes/no question and blindly trust the host's ssh key
 	# -q suppresses the server welcome message
 	# -p specifies the port number
-	sshpass -e ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" << EOF
+		exfil_retry_command sshpass -e ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" << EOF
 		mysqldump --user="${SITE[production_mysql_user]}" --password="${SITE[production_mysql_password]}" "${SITE[production_mysql_database]}" > "${SITE[production_root_path]}${FILE}" --no-tablespaces
 EOF
 	# $? is the exit status of the most recently-executed command; by convention
@@ -213,31 +302,36 @@ EOF
 	if [ "$?" -ne 0 ]; then
 		echo "mysqldump failed, exporting via wp-cli..."
 
-		sshpass -e ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "
+		if ! exfil_retry_command sshpass -e ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "
 			cd \"${SITE[production_path]}\";
 			wp db export \"${REMOTE_WPCLI_EXPORT}\" --skip-plugins
 		"
-		# did wp-cli create the file?
-		if [ "$?" -eq 0 ]; then
-			echo "wp-cli export success"
-			sshpass -p "${SITE[ssh_password]}" scp -P "${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}":"${REMOTE_WPCLI_EXPORT}" "${SITE[local_path]}"
-			if [ "$?" -eq 0 ]; then
-				# rename it from mysql.sql to the file name we will use later
-				mv "${SITE[local_path]}$(basename "${REMOTE_WPCLI_EXPORT}")" "${SITE[local_path]}${FILE}"
-			fi
-			# clean up server-side fallback export file
-			sshpass -e ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "rm -f \"${REMOTE_WPCLI_EXPORT}\""
+		then
+			exfil_fail "wp db export failed on ${SITE[ssh_user_at_host]}."
 		fi
+		echo "wp-cli export success"
+		if ! exfil_retry_command sshpass -p "${SITE[ssh_password]}" rsync -avz --partial -e "ssh -p ${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}:${REMOTE_WPCLI_EXPORT}" "${SITE[local_path]}"
+		then
+			exfil_fail "Failed to download the exported SQL file from ${SITE[ssh_user_at_host]}."
+		fi
+		# rename it from mysql.sql to the file name we will use later
+		mv "${SITE[local_path]}$(basename "${REMOTE_WPCLI_EXPORT}")" "${SITE[local_path]}${FILE}"
+		# clean up server-side fallback export file
+		sshpass -e ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "rm -f \"${REMOTE_WPCLI_EXPORT}\""
 	else
 		echo "mysqldump success"
 
 		# download the .sql payload
 		echo "Downloading .sql file..."
-		sshpass -p "${SITE[ssh_password]}" scp -P "${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}":"${SITE[production_root_path]}${FILE}" "${SITE[local_path]}"
+		if ! exfil_retry_command sshpass -p "${SITE[ssh_password]}" rsync -avz --partial -e "ssh -p ${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}:${SITE[production_root_path]}${FILE}" "${SITE[local_path]}"
+		then
+			exfil_fail "Failed to download ${FILE} from ${SITE[ssh_user_at_host]}."
+		fi
 
 		# delete the .sql payload from the server
 		echo "Deleting .sql file from server..."
 		sshpass -e ssh -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "rm -f ${SITE[production_root_path]}${FILE}"
+	fi
 	fi
 
 	# maybe download files
@@ -258,9 +352,15 @@ EOF
 
 		o) # Themes & Plugins
 			echo "Downloading the wp-content/themes folder..."
-			sshpass -p "${SITE[ssh_password]}" rsync -azv -e 'ssh -p '"${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}":"${SITE[production_path]}wp-content/themes" "${SITE[local_path]}wp-content"
+			if ! exfil_retry_command sshpass -p "${SITE[ssh_password]}" rsync -azv --partial -e 'ssh -p '"${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}":"${SITE[production_path]}wp-content/themes" "${SITE[local_path]}wp-content"
+			then
+				exfil_fail "Failed to download wp-content/themes from ${SITE[ssh_user_at_host]}."
+			fi
 			echo "Downloading the wp-content/plugins folder..."
-			sshpass -p "${SITE[ssh_password]}" rsync -azv -e 'ssh -p '"${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}":"${SITE[production_path]}wp-content/plugins" "${SITE[local_path]}wp-content"
+			if ! exfil_retry_command sshpass -p "${SITE[ssh_password]}" rsync -azv --partial -e 'ssh -p '"${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}":"${SITE[production_path]}wp-content/plugins" "${SITE[local_path]}wp-content"
+			then
+				exfil_fail "Failed to download wp-content/plugins from ${SITE[ssh_user_at_host]}."
+			fi
 		;;
 
 		u) # Uploads
@@ -311,9 +411,12 @@ else
 	# can't automate this unless we track the password on the key
 	# ssh-add /Users/{user-name}/{...}/"${SITE[ssh_remote_key_file]}"
 
+	if exfil_host_is_wpengine; then
+		exfil_export_with_wpcli
+	else
 	echo "Exporting database..."
 
-	ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" << EEOF
+	exfil_retry_command ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" << EEOF
 		mysqldump --user="${SITE[production_mysql_user]}" --password="${SITE[production_mysql_password]}" "${SITE[production_mysql_database]}" > "${SITE[production_root_path]}${FILE}" --no-tablespaces
 EEOF
 	# $? is the exit status of the most recently-executed command; by convention
@@ -321,31 +424,36 @@ EEOF
 	if [ "$?" -ne 0 ]; then
 		echo "mysqldump failed, exporting via wp-cli..."
 
-		ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "
+		if ! exfil_retry_command ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "
 			cd \"${SITE[production_path]}\";
 			wp db export \"${REMOTE_WPCLI_EXPORT}\" --skip-plugins
 		"
-		# did wp-cli create the file?
-		if [ "$?" -eq 0 ]; then
-			echo "wp-cli export success"
-			scp -P "${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}":"${REMOTE_WPCLI_EXPORT}" "${SITE[local_path]}"
-			if [ "$?" -eq 0 ]; then
-				# rename it from mysql.sql to the file name we will use later
-				mv "${SITE[local_path]}$(basename "${REMOTE_WPCLI_EXPORT}")" "${SITE[local_path]}${FILE}"
-			fi
-			# clean up server-side fallback export file
-			ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "rm -f \"${REMOTE_WPCLI_EXPORT}\""
+		then
+			exfil_fail "wp db export failed on ${SITE[ssh_user_at_host]}."
 		fi
+		echo "wp-cli export success"
+		if ! exfil_retry_command rsync -avz --partial -e "ssh -p ${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}:${REMOTE_WPCLI_EXPORT}" "${SITE[local_path]}"
+		then
+			exfil_fail "Failed to download the exported SQL file from ${SITE[ssh_user_at_host]}."
+		fi
+		# rename it from mysql.sql to the file name we will use later
+		mv "${SITE[local_path]}$(basename "${REMOTE_WPCLI_EXPORT}")" "${SITE[local_path]}${FILE}"
+		# clean up server-side fallback export file
+		ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "rm -f \"${REMOTE_WPCLI_EXPORT}\""
 	else
 		echo "mysqldump success"
 
 		# download the .sql payload
 		echo "Downloading .sql file..."
-		scp -O -P "${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}":"${SITE[production_root_path]}${FILE}" "${SITE[local_path]}"
+		if ! exfil_retry_command rsync -avz --partial -e "ssh -p ${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}:${SITE[production_root_path]}${FILE}" "${SITE[local_path]}"
+		then
+			exfil_fail "Failed to download ${FILE} from ${SITE[ssh_user_at_host]}."
+		fi
 
 		# delete the .sql payload from the server
 		echo "Deleting .sql file from server..."
 		ssh -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "rm -f ${SITE[production_root_path]}${FILE}"
+	fi
 	fi
 
 	# maybe download files
@@ -362,9 +470,15 @@ EEOF
 
 		o) # Themes & Plugins
 			echo "Downloading the wp-content/themes folder..."
-			rsync -azv -e 'ssh -p '"${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}":"${SITE[production_path]}wp-content/themes" "${SITE[local_path]}wp-content"
+			if ! exfil_retry_command rsync -azv --partial -e 'ssh -p '"${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}":"${SITE[production_path]}wp-content/themes" "${SITE[local_path]}wp-content"
+			then
+				exfil_fail "Failed to download wp-content/themes from ${SITE[ssh_user_at_host]}."
+			fi
 			echo "Downloading the wp-content/plugins folder..."
-			rsync -azv -e 'ssh -p '"${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}":"${SITE[production_path]}wp-content/plugins" "${SITE[local_path]}wp-content"
+			if ! exfil_retry_command rsync -azv --partial -e 'ssh -p '"${SITE[ssh_port]}" "${SITE[ssh_user_at_host]}":"${SITE[production_path]}wp-content/plugins" "${SITE[local_path]}wp-content"
+			then
+				exfil_fail "Failed to download wp-content/plugins from ${SITE[ssh_user_at_host]}."
+			fi
 		;;
 
 		u) # Uploads
@@ -414,8 +528,7 @@ fi
 
 # if local file does not exist, do not continue
 if [ ! -f "${SITE[local_path]}${FILE}" ]; then
-	echo "Local .sql file not found, aborting"
-	exit
+	exfil_fail "Local .sql file not found, aborting."
 fi
 
 
@@ -428,7 +541,7 @@ dir=$(pwd)
 cd "${SITE[local_path]}"
 
 # Stash the local $table_prefix before we wipe the database
-TABLE_PREFIX_LOCAL=$(wp db prefix)
+TABLE_PREFIX_LOCAL=$(exfil_wp db prefix 2>/dev/null | tail -n 1 | tr -d '[:space:]')
 
 # Start the MySQL monitor
 # Drop all tables in the local database
@@ -458,27 +571,32 @@ then
 	sed -i '' "s/\$table_prefix = \"${TABLE_PREFIX_LOCAL}\"/\$table_prefix = \"${TABLE_PREFIX}\"/" wp-config.php
 fi
 
-# Replace site URLs from production to development
-echo "Replacing ${SITE[production_domain]} with ${SITE[local_domain]}..."
-wp search-replace "${SITE[production_domain]}" "${SITE[local_domain]}" --all-tables-with-prefix --report-changed-only
-# Gravity Forms stores URLs in JSON in the wp_gf_form_meta table with https:\/\/.breakfastco.xyz
-echo "Replacing ${SITE[production_domain]//\//\\\/} with ${SITE[local_domain]//\//\\\/}..."
-wp search-replace "${SITE[production_domain]//\//\\\/}" "${SITE[local_domain]//\//\\\/}" --all-tables-with-prefix --report-changed-only
+# Replace a string in every prefixed table.
+wp_search_replace() {
+	wp search-replace "$1" "$2" \
+		--all-tables-with-prefix \
+		--report-changed-only \
+		--skip-packages
+}
 
-# Also replace www versions of the domains if production_domain is not already www
-# The == comparison operator behaves differently within a double-brackets
-# [[ $a == z* ]]   # True if $a starts with a "z" (wildcard matching).
+# Match "/host". Covers both "://host" and the JSON form "\/\/host" used by
+# Gravity Forms.
+prod_host="/${SITE[production_domain]#://}"
+local_host="/${SITE[local_domain]#://}"
+echo "Replacing ${prod_host} with ${local_host}..."
+wp_search_replace "${prod_host}" "${local_host}"
+
+# Also replace www versions of the domains if production_domain is not already www.
+# [[ $a == z* ]] is true if $a starts with a "z" (wildcard matching).
 if [[ "${SITE[production_domain]}" != ://www* ]]
 then
-	WWWPROD=${SITE[production_domain]//:\/\//:\/\/www.}
-	WWWLOCAL=${SITE[local_domain]//:\/\//:\/\/www.}
-	echo "Replacing ${WWWPROD} with ${WWWLOCAL}..."
-	wp search-replace "${WWWPROD}" "${WWWLOCAL}" --all-tables-with-prefix --report-changed-only
+	echo "Replacing /www.${prod_host#/} with /www.${local_host#/}..."
+	wp_search_replace "/www.${prod_host#/}" "/www.${local_host#/}"
 fi
 
 # and file paths
 echo "Replacing ${SITE[production_path]} with ${SITE[local_path]}..."
-wp search-replace "${SITE[production_path]}" "${SITE[local_path]}" --all-tables-with-prefix --report-changed-only
+wp_search_replace "${SITE[production_path]}" "${SITE[local_path]}"
 
 # Delete the local .sql files
 if [ "n" == "$keep_sql_file" ]
@@ -491,15 +609,13 @@ if [ "o" == "$download_wp_content" ] || [ "p" == "$download_wp_content" ] || [ "
 then
 	# install all active plugins based on the `active_plugins` option value
 	# that was just written to the database
-	wp option get active_plugins --format=json | php -r "foreach( json_decode( fgets(STDIN) ) as \$value ) { \$p=explode('/',\$value);fwrite(STDOUT, (is_array( \$p ) ? \$p[0] : \$p).PHP_EOL); }" | xargs -n1 bash -c '
-	VERSION=$(wp plugin get $0 --field=version --quiet)
-	echo "Trying to install ${0}"
+	exfil_wp option get active_plugins --format=json | php -r "foreach( json_decode( fgets(STDIN) ) as \$value ) { \$p=explode('/',\$value);fwrite(STDOUT, (is_array( \$p ) ? \$p[0] : \$p).PHP_EOL); }" | xargs -n1 bash -c '
+	VERSION=$(php -d display_errors=0 "$(command -v wp)" plugin get $0 --field=version --quiet 2>/dev/null | tail -n 1 | tr -d "[:space:]")
 	if [ ${#VERSION} -gt 0 ]
 	then
-		echo "Specifying version ${VERSION}"
-		wp plugin install $0 --version=${VERSION}
+		echo "Plugin ${0} is already installed (${VERSION})."
 	else
-		echo "No version number found"
+		echo "Trying to install ${0}"
 		wp plugin install $0
 	fi'
 fi
@@ -614,7 +730,19 @@ wp option update new_admin_email "${development_email}" --skip-plugins --skip-th
 # Restore the previous WP Cron setting locally.
 if [ "true" = "${LOCAL_DISABLE_WP_CRON_WAS_SET}" ]
 then
-	wp config set DISABLE_WP_CRON "${LOCAL_DISABLE_WP_CRON_VALUE}" --raw --path="${SITE[local_path]}"
+	# Only write a real boolean back. A PHP notice captured from wp-cli was
+	# previously stored here and written into wp-config.php.
+	case "${LOCAL_DISABLE_WP_CRON_VALUE}" in
+		1|true)
+			wp config set DISABLE_WP_CRON true --raw --path="${SITE[local_path]}"
+		;;
+		0|false|'')
+			wp config set DISABLE_WP_CRON false --raw --path="${SITE[local_path]}"
+		;;
+		*)
+			echo "Leaving DISABLE_WP_CRON true. The saved value was not a boolean, so it was not written back to wp-config.php."
+		;;
+	esac
 else
 	wp config delete DISABLE_WP_CRON --type=constant --path="${SITE[local_path]}"
 fi

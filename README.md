@@ -2,6 +2,8 @@
 
 A bash script that extracts production WordPress websites and updates their local versions on my computer. Designed to run on a MacBook.
 
+The repo also holds [`landfall.sh`](#landfall-making-a-copied-down-multisite-reachable-locally), which makes a copied-down WordPress multisite reachable locally.
+
 ## How to Use
 
 ### Dependencies
@@ -68,8 +70,8 @@ export SSHPASS="${SITE[ssh_password]}"
 - __local_mysql_database__ The name of the database on the local server. *wp_breakfastco*
 - __local_mysql_user__ The name of the user with permission to query the local database. *root*
 - __local_mysql_password__ The local database user's password *root*
-- __production_domain__ The remote site's domain including subdomain and starting with `://`. Used to change all URLs stored in the database. A version that begins with ://www. will also be replaced. *://example.com*
-- __local_domain__ The local site's domain including subdomain. A version beginning with `://www.` will also replace versions of production_domain beginning with `://www.`. *://example.test*
+- __production_domain__ The remote site's domain including subdomain and starting with `://`. Used to change all URLs stored in the database. The host is matched with a leading slash, so both `://example.com` and JSON `\/\/example.com` are replaced in one pass. When this value does not already start with `://www.`, a `www.` version is replaced too. *://example.com*
+- __local_domain__ The local site's domain including subdomain and starting with `://`. *://example.test*
 - __production_path__ Full path to the WordPress root folder on the remote server. *path/public_html/example.com/*
 - __local_path__ Full path to the WordPress root folder on the local server. */Users/user/Sites/example/*
 - __production_root_path__ Full path to the user's home directory you land in when connecting to the server via SSH. Sometimes does not like a preceding slash. *path/*
@@ -95,7 +97,80 @@ source ~/Sites/site.conf && cd "${SITE[local_path]}" && eval "${SITE[script_afte
 
 The `source` loads the conf and populates the `SITE` array. The `cd` puts the shell in the WordPress root so wp-cli targets the right site. Then `eval` runs the commands exactly as exfil would.
 
+## landfall: making a copied-down multisite reachable locally
+
+`exfil.sh` extracts a site from production. `landfall.sh` is the other half: it takes a WordPress **multisite** that has just landed on this Mac and makes every blog in the network resolve through Valet. exfil rewrites one domain pair, the primary site's, which leaves a multisite half-done — every content URL rewritten and most of the blogs still unreachable.
+
+The name is the counterpart to exfil's: exfil is the extraction, landfall is where the site comes ashore and starts being somewhere. `infil` was the obvious pair but it reads as the reverse direction, like pushing a site back up to the server, which is the one thing this script must never do.
+
+### Dependencies
+
+1. Requires bash 4.2, the same as exfil.
+2. Requires [wp-cli](https://wp-cli.org/).
+3. Requires [Laravel Valet](https://laravel.com/docs/valet).
+4. Requires `jq` to read `~/.config/valet/config.json`.
+
+### Instructions
+
+Run it from a WordPress root, or pass a path:
+
+```bash
+bash ~/Sites/exfil/landfall.sh --dry-run
+```
+
+```bash
+bash ~/Sites/exfil/landfall.sh ~/Sites/example
+```
+
+It is harmless on a single site — it detects `MULTISITE` and exits cleanly — so it is safe to put in every .conf file's `script_after`, where it runs in the site root with no arguments:
+
+```
+[script_after]="bash /Users/user/Sites/exfil/landfall.sh"
+```
+
+### Options
+
+- __--dry-run__ Report every intended change without making any.
+- __--no-secure__ Skip `valet secure`, and skip the `http` to `https` rewrite that depends on a certificate existing. Blogs converted this way stay on `http`, and a later run sees them as already local and leaves them alone; `--secure-all` is how you come back to them.
+- __--secure-all__ Also issue certificates for, and move to `https`, blogs that were already on the Valet TLD. Off by default so a routine run does not touch a blog somebody converted by hand.
+- __--all-blogs__ Include blogs flagged `archived` or `deleted` in `wp_blogs`. They are skipped by default: WordPress refuses to serve them anyway, so rewriting their URLs buys nothing and risks colliding with a live blog.
+- __--no-cookie-domain__ Leave `wp-config.php` alone instead of defining `COOKIE_DOMAIN` as an empty string.
+- __--help__ Usage.
+
+### What it does
+
+1. Reads `MULTISITE`, `SUBDOMAIN_INSTALL`, `DOMAIN_CURRENT_SITE`, `PATH_CURRENT_SITE` and `$table_prefix` from `wp-config.php`, and the blog list from `wp_blogs`.
+2. Defines `COOKIE_DOMAIN` as an empty string in `wp-config.php` if it is not defined already, so you can log in to a mapped-domain blog.
+3. Works out each blog's local hostname by keeping the hostname and swapping its public suffix for the Valet TLD, so `www.example.co.uk` becomes `www.example.test`. A short list of two-label suffixes in the script keeps `.co.uk` and `.com.au` from turning into `example.co.test`.
+4. Search-replaces the old hostname for the new one across the network with `--network --all-tables-with-prefix --report-changed-only`, then reads `wp_blogs.domain` back to confirm it moved rather than trusting the replacement count.
+5. Runs `valet link` for any hostname Valet is not already serving, and `valet secure` for its certificate.
+6. Rewrites `http://` to `https://` for each converted hostname once its certificate exists, in both the plain and the JSON-escaped form.
+7. Reports what it changed, and which already-local blogs are still on `http`.
+
+### Notes on how it decides things
+
+- __Valet serves wildcard subdomains__ of any parked or linked site, so in a subdomain multisite a blog that is a subdomain of the primary needs no link at all. `www.example.com` becoming `www.example.test` is served by the parked `example` directory for free. landfall resolves each hostname label by label against `~/.config/valet/Sites` and the parked `paths`, and only links what nothing already serves. It links the bare name rather than the `www` one, because linking `example` covers `example.test` and `www.example.test` both.
+- __Matching the bare hostname, not `/host`.__ exfil deliberately matches `/host` so that `://host` and the escaped `\/\/host` that Gravity Forms stores are both caught in one pass. But `wp_blogs.domain` holds a bare hostname with no leading slash, so that pattern never touches it. landfall matches the bare hostname, which updates `wp_blogs.domain` along with everything else in a single pass.
+- __COOKIE_DOMAIN.__ A mapped-domain network cannot be logged in to without it. For a subdomain install `ms_cookie_constants()` sets `COOKIE_DOMAIN` to `'.' . DOMAIN_CURRENT_SITE`, and that cookie is never sent to a blog on a different root domain, so wp-login.php answers "Cookies are blocked or not supported by your browser" and the login loop never ends. Empty means use the request host. landfall inserts it after the last of the multisite constants, so it is defined before `ms_cookie_constants()` runs and so the next person reading `wp-config.php` finds it where it belongs. It is applied to every multisite, not only the ones with mapped domains: it is harmless for a subdirectory network where every blog shares the host, and for a subdomain network where every blog is under the primary, and you do not have to remember which kind you are looking at.
+- __The primary is special.__ If blog 1's domain changes, `DOMAIN_CURRENT_SITE` in `wp-config.php` and the `wp_site` table have to move with it or the whole network stops resolving. landfall does the primary first, writes `wp-config.php` immediately after the database, and verifies both.
+- __Subdirectory multisites.__ With `SUBDOMAIN_INSTALL` false, blogs sharing the primary domain are told apart by their path and need nothing of their own; converting the primary rewrites the one hostname they all use. Only blogs with their own mapped domain are converted.
+- __Idempotent.__ Running it twice is a no-op. Blogs already on the Valet TLD are skipped and `valet link` is never re-run for an existing link.
+
+### It refuses rather than half-finishing
+
+- A target path that is not under `~/Sites` or `~/sites`.
+- A hostname that would not end in the Valet TLD after conversion.
+- A collision: `example.com` and `example.co.uk` both reduce to `example.test`. It stops before changing anything rather than silently merging two blogs.
+- A hostname another local site already serves, which would leave the blog shadowed.
+
 ## changelog
+
+### 3.2.0
+
+- __Added__ `landfall.sh`, which makes a copied-down multisite reachable locally. Documented above. Call it from a .conf file's `script_after`; it exits cleanly on a single site.
+- __Changed__ Replaces `/host` instead of `://host`, so plain URLs and JSON-escaped URLs are updated in one pass instead of two. Plugins and themes still load so serialized objects can be rewritten.
+- __Fixed__ On WP Engine, exports the database with wp-cli into the site directory, where rsync can download it, and retries that export.
+- __Fixed__ Skips `wp plugin install` when the plugin is already on disk, so premium plugins are not requested from WordPress.org.
 
 ### 3.0.0
 

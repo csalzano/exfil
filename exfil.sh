@@ -543,6 +543,15 @@ cd "${SITE[local_path]}"
 # Stash the local $table_prefix before we wipe the database
 TABLE_PREFIX_LOCAL=$(exfil_wp db prefix 2>/dev/null | tail -n 1 | tr -d '[:space:]')
 
+# Views, triggers, and routines name the production database user as their
+# DEFINER, and that user does not exist locally. Use whoever runs the import.
+# Matches only the lines where a dump defines these, so content is never changed.
+echo "Replacing DEFINER users..."
+if ! LC_ALL=C sed -i '' -E '/^(\/\*M?!|CREATE )/s/DEFINER=`([^`]|``)*`@`([^`]|``)*`/DEFINER=CURRENT_USER/' "${SITE[local_path]}${FILE}"
+then
+	exfil_fail "Failed to replace DEFINER users in ${SITE[local_path]}${FILE}."
+fi
+
 # Start the MySQL monitor
 # Drop all tables in the local database
 # Run the file we've downloaded and modified

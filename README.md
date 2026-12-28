@@ -169,6 +169,7 @@ It is harmless on a single site — it detects `MULTISITE` and exits cleanly —
 
 - __Fixed__ Drops every table in the local database before importing. The wipe query had extra quotes around the database name, so it never found the tables and MySQL printed `ERROR 1065` and `ERROR 1243`. An empty database is now a no-op.
 - __Fixed__ Exports with `mariadb-dump` when the server has it, and `mysqldump` otherwise. Avoids MariaDB's "Deprecated program name" warning. Fixes #28.
+- __Fixed__ Replaces the production database user in `DEFINER` statements with the local user before importing, so views, triggers, and routines work locally. Fixes #22.
 
 ### 3.2.0
 

@@ -295,12 +295,12 @@ then
 	# -q suppresses the server welcome message
 	# -p specifies the port number
 		exfil_retry_command sshpass -e ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" << EOF
-		mysqldump --user="${SITE[production_mysql_user]}" --password="${SITE[production_mysql_password]}" "${SITE[production_mysql_database]}" > "${SITE[production_root_path]}${FILE}" --no-tablespaces
+		"\$(command -v mariadb-dump || command -v mysqldump)" --user="${SITE[production_mysql_user]}" --password="${SITE[production_mysql_password]}" "${SITE[production_mysql_database]}" > "${SITE[production_root_path]}${FILE}" --no-tablespaces
 EOF
 	# $? is the exit status of the most recently-executed command; by convention
 	# 0 means success and anything else indicates failure.
 	if [ "$?" -ne 0 ]; then
-		echo "mysqldump failed, exporting via wp-cli..."
+		echo "Database dump failed, exporting via wp-cli..."
 
 		if ! exfil_retry_command sshpass -e ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "
 			cd \"${SITE[production_path]}\";
@@ -319,7 +319,7 @@ EOF
 		# clean up server-side fallback export file
 		sshpass -e ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "rm -f \"${REMOTE_WPCLI_EXPORT}\""
 	else
-		echo "mysqldump success"
+		echo "Database dump success"
 
 		# download the .sql payload
 		echo "Downloading .sql file..."
@@ -417,12 +417,12 @@ else
 	echo "Exporting database..."
 
 	exfil_retry_command ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" << EEOF
-		mysqldump --user="${SITE[production_mysql_user]}" --password="${SITE[production_mysql_password]}" "${SITE[production_mysql_database]}" > "${SITE[production_root_path]}${FILE}" --no-tablespaces
+		"\$(command -v mariadb-dump || command -v mysqldump)" --user="${SITE[production_mysql_user]}" --password="${SITE[production_mysql_password]}" "${SITE[production_mysql_database]}" > "${SITE[production_root_path]}${FILE}" --no-tablespaces
 EEOF
 	# $? is the exit status of the most recently-executed command; by convention
 	# 0 means success and anything else indicates failure.
 	if [ "$?" -ne 0 ]; then
-		echo "mysqldump failed, exporting via wp-cli..."
+		echo "Database dump failed, exporting via wp-cli..."
 
 		if ! exfil_retry_command ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "
 			cd \"${SITE[production_path]}\";
@@ -441,7 +441,7 @@ EEOF
 		# clean up server-side fallback export file
 		ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "rm -f \"${REMOTE_WPCLI_EXPORT}\""
 	else
-		echo "mysqldump success"
+		echo "Database dump success"
 
 		# download the .sql payload
 		echo "Downloading .sql file..."

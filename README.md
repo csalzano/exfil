@@ -165,6 +165,10 @@ It is harmless on a single site — it detects `MULTISITE` and exits cleanly —
 
 ## changelog
 
+### 3.2.1
+
+- __Fixed__ Drops every table in the local database before importing. The wipe query had extra quotes around the database name, so it never found the tables and MySQL printed `ERROR 1065` and `ERROR 1243`. An empty database is now a no-op.
+
 ### 3.2.0
 
 - __Added__ `landfall.sh`, which makes a copied-down multisite reachable locally. Documented above. Call it from a .conf file's `script_after`; it exits cleanly on a single site.

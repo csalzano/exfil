@@ -15,7 +15,7 @@
 #
 #       extracts WordPress databases and files
 #
-#		version 3.2.0
+#		version 3.2.1
 #
 
 
@@ -546,15 +546,17 @@ TABLE_PREFIX_LOCAL=$(exfil_wp db prefix 2>/dev/null | tail -n 1 | tr -d '[:space
 # Start the MySQL monitor
 # Drop all tables in the local database
 # Run the file we've downloaded and modified
-# If the database has no tables, this will output a few errors. No big deal.
+# An empty database is a no-op: PREPARE cannot run an empty statement.
 mysql --host=localhost --user="${SITE[local_mysql_user]}" --password="${SITE[local_mysql_password]}" -f --database="${SITE[local_mysql_database]}" <<EOFMYSQL
 SET SESSION group_concat_max_len = 1000000;
+SET FOREIGN_KEY_CHECKS = 0;
 SET @tables = NULL;
-SELECT GROUP_CONCAT('\`', table_schema, '\`.', table_name) INTO @tables FROM information_schema.tables WHERE table_schema = '"${SITE[local_mysql_database]}"';
-SET @tables = IF( @tables IS NOT NULL, CONCAT( 'DROP TABLE ', @tables ), '' );
-PREPARE stmt1 FROM @tables;
+SELECT GROUP_CONCAT('\`', table_schema, '\`.', table_name) INTO @tables FROM information_schema.tables WHERE table_schema = '${SITE[local_mysql_database]}' AND table_type = 'BASE TABLE';
+SET @drop_sql = IFNULL(CONCAT('DROP TABLE IF EXISTS ', @tables), 'DO 0');
+PREPARE stmt1 FROM @drop_sql;
 EXECUTE stmt1;
 DEALLOCATE PREPARE stmt1;
+SET FOREIGN_KEY_CHECKS = 1;
 SET autocommit=0;
 source ${SITE[local_path]}$FILE;
 COMMIT;

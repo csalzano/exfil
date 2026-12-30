@@ -213,37 +213,37 @@ fi
 # Delete local files
 case $delete_wp_content in
 	t)
-		rm -rf "${SITE[local_path]}wp-content/themes/*"
+		rm -rf "${SITE[local_path]}wp-content/themes/"*
 	;;
 
 	p) # Plugins
-		rm -rf "${SITE[local_path]}wp-content/plugins/*"
+		rm -rf "${SITE[local_path]}wp-content/plugins/"*
 	;;
 
 	o) # Themes & Plugins
-		rm -rf "${SITE[local_path]}wp-content/themes/*"
-		rm -rf "${SITE[local_path]}wp-content/plugins/*"
+		rm -rf "${SITE[local_path]}wp-content/themes/"*
+		rm -rf "${SITE[local_path]}wp-content/plugins/"*
 	;;
 
 	u) # Uploads
-		rm -rf "${SITE[local_path]}wp-content/uploads/*"
+		rm -rf "${SITE[local_path]}wp-content/uploads/"*
 	;;
 
 	ugf) # Gravity Forms uploads
-		rm -rf "${SITE[local_path]}wp-content/uploads/gravity_forms/*"
+		rm -rf "${SITE[local_path]}wp-content/uploads/gravity_forms/"*
 	;;
 
 	a) # Themes, Plugins, Must-Use Plugins, and Uploads
-		rm -rf "${SITE[local_path]}wp-content/themes/*"
-		rm -rf "${SITE[local_path]}wp-content/plugins/*"
-		rm -rf "${SITE[local_path]}wp-content/mu-plugins/*"
-		rm -rf "${SITE[local_path]}wp-content/uploads/*"
+		rm -rf "${SITE[local_path]}wp-content/themes/"*
+		rm -rf "${SITE[local_path]}wp-content/plugins/"*
+		rm -rf "${SITE[local_path]}wp-content/mu-plugins/"*
+		rm -rf "${SITE[local_path]}wp-content/uploads/"*
 	;;
 
 	b) # Themes, Plugins, and Uploads
-		rm -rf "${SITE[local_path]}wp-content/themes/*"
-		rm -rf "${SITE[local_path]}wp-content/plugins/*"
-		rm -rf "${SITE[local_path]}wp-content/uploads/*"
+		rm -rf "${SITE[local_path]}wp-content/themes/"*
+		rm -rf "${SITE[local_path]}wp-content/plugins/"*
+		rm -rf "${SITE[local_path]}wp-content/uploads/"*
 	;;
 
 	c) # All of wp-content
@@ -294,9 +294,7 @@ then
 	# -o delivers option StrictHostKeyChecking=no to avoid a yes/no question and blindly trust the host's ssh key
 	# -q suppresses the server welcome message
 	# -p specifies the port number
-		exfil_retry_command sshpass -e ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" << EOF
-		"\$(command -v mariadb-dump || command -v mysqldump)" --user="${SITE[production_mysql_user]}" --password="${SITE[production_mysql_password]}" "${SITE[production_mysql_database]}" > "${SITE[production_root_path]}${FILE}" --no-tablespaces
-EOF
+		exfil_retry_command sshpass -e ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "\"\$(command -v mariadb-dump || command -v mysqldump)\" --user=\"${SITE[production_mysql_user]}\" --password=\"${SITE[production_mysql_password]}\" \"${SITE[production_mysql_database]}\" > \"${SITE[production_root_path]}${FILE}\" --no-tablespaces"
 	# $? is the exit status of the most recently-executed command; by convention
 	# 0 means success and anything else indicates failure.
 	if [ "$?" -ne 0 ]; then
@@ -416,9 +414,7 @@ else
 	else
 	echo "Exporting database..."
 
-	exfil_retry_command ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" << EEOF
-		"\$(command -v mariadb-dump || command -v mysqldump)" --user="${SITE[production_mysql_user]}" --password="${SITE[production_mysql_password]}" "${SITE[production_mysql_database]}" > "${SITE[production_root_path]}${FILE}" --no-tablespaces
-EEOF
+	exfil_retry_command ssh -q -o StrictHostKeyChecking=no "${SITE[ssh_user_at_host]}" -p "${SITE[ssh_port]}" "\"\$(command -v mariadb-dump || command -v mysqldump)\" --user=\"${SITE[production_mysql_user]}\" --password=\"${SITE[production_mysql_password]}\" \"${SITE[production_mysql_database]}\" > \"${SITE[production_root_path]}${FILE}\" --no-tablespaces"
 	# $? is the exit status of the most recently-executed command; by convention
 	# 0 means success and anything else indicates failure.
 	if [ "$?" -ne 0 ]; then
